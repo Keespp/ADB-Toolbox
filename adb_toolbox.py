@@ -394,6 +394,17 @@ CMD_VERSIONES = ("for p in $(pm list packages %s | cut -d: -f2); do "
                  "dumpsys package $p | grep -m2 -e versionCode= -e versionName=; "
                  "done")
 
+CMD_CPU = ("echo $$; cat /proc/stat; cat /proc/[0-9]*/stat; sleep 1; "
+           "echo ---; cat /proc/stat; cat /proc/[0-9]*/stat")
+CMD_TEMPERATURAS = ("for z in /sys/class/thermal/thermal_zone*; do "
+                    "echo $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null); "
+                    "done")
+TEMP_CLASES = (("CPU", ("cpu", "soc", "tsens", "cluster", "big", "little")),
+               ("GPU", ("gpu", "mali", "g3d")),
+               ("RAM", ("ddr", "dram", "mem")))
+TEMP_FUERA = ("bat", "bms", "charg")
+TEMP_MAXIMA = 125
+
 PROPS_SERIE = ("persist.sys.serialno", "persist.sys.sn", "ro.serialno",
                "ro.boot.serialno", "ro.boot.sn", "ril.serialnumber", "gsm.serial")
 PROPS_COMPILACION = ("ro.build.display.id", "ro.build.id",
@@ -633,6 +644,101 @@ def ram_de_adb(salida_ps):
             total += procesos[pid][1]
         pendientes.extend(hijos.get(pid, []))
     return total
+
+def _muestra_cpu(texto):
+    total = inactivo = None
+    nucleos = 0
+    procesos = {}
+    for linea in texto.splitlines():
+        partes = linea.split()
+        if not partes:
+            continue
+        if partes[0] == "cpu":
+            try:
+                cifras = [int(c) for c in partes[1:9]]
+            except ValueError:
+                continue
+            total, inactivo = sum(cifras), sum(cifras[3:5])
+            continue
+        if re.match(r"cpu\d+$", partes[0]):
+            nucleos += 1
+            continue
+        m = re.match(r"\s*(\d+) \((.*)\)\s+(.*)$", linea)
+        if not m:
+            continue
+        resto = m.group(3).split()
+        try:
+            procesos[int(m.group(1))] = (int(resto[1]),
+                                         int(resto[11]) + int(resto[12]), m.group(2))
+        except (ValueError, IndexError):
+            continue
+    return total, inactivo, nucleos, procesos
+
+def cpu_de_muestras(salida):
+    lineas = (salida or "").splitlines()
+    if "---" not in lineas[1:]:
+        return None
+    corte = lineas.index("---", 1)
+    t1, i1, _, antes = _muestra_cpu("\n".join(lineas[1:corte]))
+    t2, i2, nucleos, despues = _muestra_cpu("\n".join(lineas[corte + 1:]))
+    if t1 is None or t2 is None or t2 <= t1:
+        return None
+    paso = float(t2 - t1)
+    uso = max(0.0, min(1.0, 1 - (i2 - i1) / paso))
+    raices = {pid for pid, (_, _, nombre) in despues.items() if nombre == "adbd"}
+    if not raices:
+        return uso, None, nucleos
+    propios = set()
+    pid = int(lineas[0]) if lineas[0].strip().isdigit() else None
+    while pid in despues and pid not in raices and pid not in propios:
+        propios.add(pid)
+        pid = despues[pid][0]
+    hijos = {}
+    for pid, (padre, _, _) in despues.items():
+        hijos.setdefault(padre, []).append(pid)
+    gastado, pendientes, vistos = 0, list(raices), set()
+    while pendientes:
+        pid = pendientes.pop()
+        if pid in vistos or pid in propios:
+            continue
+        vistos.add(pid)
+        if pid in antes:
+            gastado += max(0, despues[pid][1] - antes[pid][1])
+        pendientes.extend(hijos.get(pid, []))
+    return uso, min(1.0, gastado / paso), nucleos
+
+def _grados(cifra):
+    try:
+        valor = int(cifra)
+    except ValueError:
+        return None
+    grados = (valor / 1000.0 if abs(valor) >= 1000 else
+              valor / 10.0 if abs(valor) >= 200 else float(valor))
+    return grados if 0 < grados < TEMP_MAXIMA else None
+
+def temperaturas(salida):
+    maximas, sueltas = {}, []
+    for linea in (salida or "").splitlines():
+        partes = linea.split()
+        if len(partes) != 2:
+            continue
+        nombre, grados = partes[0], _grados(partes[1])
+        bajo = nombre.lower()
+        if grados is None or any(p in bajo for p in TEMP_FUERA):
+            continue
+        clase = next((rotulo for rotulo, claves in TEMP_CLASES
+                      if any(c in bajo for c in claves)), None)
+        if clase:
+            maximas[clase] = max(grados, maximas.get(clase, grados))
+        else:
+            sueltas.append((grados, nombre))
+    if maximas:
+        return "   ".join(f"{rotulo} {maximas[rotulo]:.1f} °C"
+                          for rotulo, _ in TEMP_CLASES if rotulo in maximas)
+    if sueltas:
+        grados, nombre = max(sueltas)
+        return f"{grados:.1f} °C   ({nombre})"
+    return ""
 
 def destino_de_soltar(hwnd, entra, sale, suelta):
     import ctypes
@@ -2618,27 +2724,35 @@ class ADBToolbox(ctk.CTk):
         self.info_bars = {}
         self.info_partes = {}
         self.info_tarjetas = []
-        for titulo, fila, col, campos, barras in [
-                ("Dispositivo", 1, 0, ["Modelo", "Fabricante", "Serie",
-                                       "CID", "CPU"], ()),
-                ("Batería", 1, 1, ["Nivel", "Estado", "Salud", "Temperatura"], ()),
-                ("Sistema", 2, 0, ["Android", "SDK", "Compilación",
-                                   "Encendido hace"], ()),
-                ("Almacenamiento y memoria", 2, 1, ["/data", "RAM", "RAM de adb"],
-                 ("/data", "RAM")),
-                ("Pantalla", 3, 0, ["Resolución", "Densidad"], ()),
-                ("Red", 3, 1, ["WiFi", "Ethernet"], ())]:
-            self._info_card(cuerpo, titulo, fila - 1, col, campos, barras,
-                            partes={"RAM": "RAM de adb"})
+        columnas = []
+        for col in (0, 1):
+            columna = ctk.CTkFrame(cuerpo, fg_color="transparent")
+            columna.grid(row=0, column=col, sticky="new",
+                         padx=(0, 5) if col == 0 else (5, 0))
+            columna.grid_columnconfigure(0, weight=1)
+            columnas.append(columna)
+        for titulo, col, campos, barras in [
+                ("Dispositivo", 0, ["Modelo", "Fabricante", "Serie",
+                                    "CID", "Arquitectura"], ()),
+                ("Rendimiento", 0, ["CPU", "CPU de adb", "RAM", "RAM de adb",
+                                    "/data", "Temperaturas"],
+                 ("CPU", "RAM", "/data")),
+                ("Batería", 1, ["Nivel", "Estado", "Salud", "Temperatura"], ()),
+                ("Sistema", 1, ["Android", "SDK", "Compilación",
+                                "Encendido hace"], ()),
+                ("Pantalla y red", 1, ["Resolución", "Densidad",
+                                       "WiFi", "Ethernet"], ())]:
+            self._info_card(columnas[col], titulo, len(columnas[col].grid_slaves()),
+                            campos, barras,
+                            partes={"CPU": "CPU de adb", "RAM": "RAM de adb"})
             self.info_tarjetas.append((titulo, campos))
         return page
 
-    def _info_card(self, parent, titulo, fila, col, campos, barras=(), partes=None):
+    def _info_card(self, parent, titulo, fila, campos, barras=(), partes=None):
         partes = partes or {}
         card = ctk.CTkFrame(parent, fg_color=COLOR_BG, corner_radius=RADIO_TARJETA,
                             border_width=1, border_color=COLOR_BORDER_SOFT)
-        card.grid(row=fila, column=col, sticky="new", pady=(0, 5),
-                  padx=(0, 5) if col == 0 else (5, 0))
+        card.grid(row=fila, column=0, sticky="new", pady=(0, 5))
         card.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(card, text=titulo, height=22,
                      font=ctk.CTkFont(size=13, weight="bold")
@@ -2825,7 +2939,7 @@ class ADBToolbox(ctk.CTk):
         if not cid and vigente():
             self.log("· CID: este equipo no lo publica con un nombre conocido. "
                      "Búscalo con:  shell getprop | grep -i cid")
-        poner("CPU", props.get("ro.product.cpu.abi", ""))
+        poner("Arquitectura", props.get("ro.product.cpu.abi", ""))
 
         sdk = props.get("ro.build.version.sdk", "")
         real = SDK_A_ANDROID.get(sdk)
@@ -2902,6 +3016,26 @@ class ADBToolbox(ctk.CTk):
             if total:
                 cifra += f"   ({adb_kb / (total * 10485.76):.1f} % de la RAM)"
             poner("RAM de adb", cifra)
+
+        if not vigente():
+            return
+        _, muestras, _ = self.run_adb(["exec-out", "sh", "-c", CMD_CPU], timeout=25)
+        cpu = cpu_de_muestras(muestras)
+        if cpu is None:
+            poner("CPU", "no disponible")
+            poner("CPU de adb", "no disponible")
+        else:
+            uso, adb, nucleos = cpu
+            cifra = f"{uso * 100:.0f} % en uso"
+            if nucleos:
+                cifra += f"   ({nucleos} núcleo{'' if nucleos == 1 else 's'})"
+            poner("CPU", cifra)
+            self._info_bar("CPU", uso, ficha, adb)
+            poner("CPU de adb", "no disponible" if adb is None
+                  else f"{adb * 100:.1f} % de la CPU")
+        _, zonas, _ = self.run_adb(["exec-out", "sh", "-c", CMD_TEMPERATURAS],
+                                   timeout=25)
+        poner("Temperaturas", temperaturas(zonas) or "no disponible")
 
         if not vigente():
             return

@@ -44,6 +44,48 @@ shell     900   250   9148   300   ffffffff 00000000 S /system/bin/sh
 shell     901   900   9148   900   00000000 b6f0c2d4 R ps
 """
 
+def stat(pid, nombre, padre, cpu):
+    return "%d (%s) S %d 0 0 0 -1 0 0 0 0 0 %d 0 0 0 20 0 1 0" % (pid, nombre, padre, cpu)
+
+MUESTRAS_CPU = "\n".join([
+    "800",
+    "cpu  3000 0 1000 4000 0 0 0 0 0 0",
+    "cpu0 750 0 250 1000 0 0 0 0 0 0",
+    "intr 12345 0 0 0",
+    stat(1, "init", 0, 100),
+    stat(500, "adbd", 1, 50),
+    stat(700, "app_process", 500, 200),
+    stat(710, "scrcpy (x) y", 700, 0),
+    stat(800, "sh", 500, 5),
+    stat(801, "cat", 800, 1),
+    stat(900, "system_server", 1, 1000),
+    "cat: /proc/999/stat: No such file or directory",
+    "---",
+    "cpu  3500 0 1200 4300 0 0 0 0 0 0",
+    "cpu0 875 0 300 1075 0 0 0 0 0 0",
+    "cpu1 875 0 300 1075 0 0 0 0 0 0",
+    "cpu2 875 0 300 1075 0 0 0 0 0 0",
+    "cpu3 875 0 300 1075 0 0 0 0 0 0",
+    stat(1, "init", 0, 120),
+    stat(500, "adbd", 1, 60),
+    stat(700, "app_process", 500, 280),
+    stat(710, "scrcpy (x) y", 700, 10),
+    stat(800, "sh", 500, 25),
+    stat(803, "cat", 800, 2),
+    stat(950, "sh", 500, 40),
+    stat(900, "system_server", 1, 1300),
+]) + "\n"
+
+ZONAS = """cpu-0-0-usr 45200
+cpu-1-0-usr 51900
+gpuss-0-usr 48000
+ddr_thermal 421
+xo-therm 38000
+axp2202-battery 31000
+pm8150b_tz -273000
+62000
+"""
+
 def responder(args):
     if args == ["exec-out", "getprop"]:
         return 0, PROPS_POS, ""
@@ -66,6 +108,10 @@ def responder(args):
             return 0, "3725.4 100.0\n", ""
         if "pm list packages" in orden:
             return 0, APPS, ""
+        if "/proc/stat" in orden:
+            return 0, MUESTRAS_CPU, ""
+        if "thermal_zone" in orden:
+            return 0, ZONAS, ""
     return None
 
 def correr():
@@ -143,6 +189,47 @@ def correr():
             "la parte de adb va en azul al final de lo usado de la barra de RAM")
     r.check(tramo.cget("fg_color") == T.COLOR_ACCENT,
             "y en el mismo azul que el rótulo «RAM de adb», que hace de leyenda")
+
+    r.check(v["Arquitectura"] == "armeabi-v7a",
+            "la ABI sale como «Arquitectura»: «CPU» es ahora el uso del procesador")
+    uso, adb_cpu, nucleos = T.cpu_de_muestras(MUESTRAS_CPU)
+    r.check(abs(uso - 0.70) < 1e-9 and nucleos == 4,
+            "el uso de CPU es lo que no fue reposo (idle + iowait) entre las dos "
+            "muestras de /proc/stat, contando todos los núcleos")
+    r.check(abs(adb_cpu - 0.10) < 1e-9,
+            "la CPU de adb suma adbd y lo que cuelga de él (scrcpy incluido), sin "
+            "el sh que toma la muestra ni lo que nació entre medias: %r" % adb_cpu)
+    r.check(T.cpu_de_muestras("") is None
+            and T.cpu_de_muestras(MUESTRAS_CPU.replace("---", "--")) is None
+            and T.cpu_de_muestras(MUESTRAS_CPU.replace("cpu  ", "xpu  ")) is None,
+            "sin las dos muestras de /proc/stat no se inventa una cifra")
+    r.check(T.cpu_de_muestras(MUESTRAS_CPU.replace("adbd", "otro"))[1] is None,
+            "sin adbd a la vista la CPU total sale igual, pero la de adb no")
+    r.check(v["CPU"] == "70 % en uso   (4 núcleos)", "uso de CPU: " + v["CPU"])
+    r.check(v["CPU de adb"] == "10.0 % de la CPU", "CPU de adb: " + v["CPU de adb"])
+    tramo_cpu = app.info_partes["CPU"]
+    sitio = tramo_cpu.place_info()
+    r.check(abs(app.info_bars["CPU"].get() - 0.70) < 1e-3
+            and tramo_cpu.winfo_manager() == "place"
+            and abs(float(sitio["relwidth"]) - 0.10) < 1e-3,
+            "la barra de CPU lleva, como la de RAM, la parte de adb en azul")
+    orden_cpu = next(c[3] for c, _ in adb.comandos if "/proc/stat" in " ".join(c))
+    r.check('"' not in orden_cpu and "'" not in orden_cpu and "sleep 1" in orden_cpu,
+            "las dos muestras van en una sola orden sin comillas, a un segundo")
+
+    r.check(v["Temperaturas"] == "CPU 51.9 °C   GPU 48.0 °C   RAM 42.1 °C",
+            "temperaturas por tipo, la más alta de cada uno, en grados aunque "
+            "lleguen en milésimas o décimas: " + v["Temperaturas"])
+    r.check(T.temperaturas("soc-thermal 52000\n") == "CPU 52.0 °C",
+            "la zona soc-thermal de las RK322x cuenta como CPU")
+    r.check(T.temperaturas("board-therm 40000\nquiet-therm 45500\n")
+            == "45.5 °C   (quiet-therm)",
+            "si ninguna zona es de CPU, GPU o RAM, sale la más caliente con su nombre")
+    r.check(T.temperaturas("axp2202-battery 35200\nmtktsbattery 30000\n") == "",
+            "la batería no se repite aquí: ya tiene su tarjeta")
+    r.check(T.temperaturas("") == "" and T.temperaturas("cpu_thermal -40\n") == ""
+            and T.temperaturas("cpu_thermal 127000\n") == "",
+            "lecturas imposibles (bajo cero, 127 °C de sensor suelto) se descartan")
 
     poner_adb(app, lambda a: (0, PS_TOOLBOX.splitlines()[0] + "\n", "")
               if a == ["exec-out", "ps", "-A"] else
